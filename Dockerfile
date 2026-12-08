@@ -12,13 +12,14 @@ WORKDIR /app
 RUN python -m venv /opt/venv \
     && useradd --create-home --shell /bin/bash appuser
 
-# Copy project metadata and application source code
-COPY pyproject.toml LICENSE.txt README.rst ./
+# Copy project metadata, pinned dependencies, and application source code
+COPY pyproject.toml requirements.txt LICENSE.txt README.rst ./
 COPY flaskr/ ./flaskr/
 
-# Install the Flaskr package and Gunicorn WSGI server
+# Install pinned dependencies and the Flaskr package
 RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir . gunicorn \
+    && pip install --no-cache-dir -r requirements.txt \
+    && pip install --no-cache-dir --no-deps . \
     && chown -R appuser:appuser /app /opt/venv
 
 # Switch to the non-root user
