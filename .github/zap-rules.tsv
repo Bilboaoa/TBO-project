@@ -1,0 +1,9 @@
+# OWASP ZAP rule overrides for CI/CD DAST gate
+# High-severity active vulnerabilities fail the pipeline; passive baseline alerts remain warnings.
+40012	FAIL	(Cross Site Scripting (Reflected))
+40014	FAIL	(Cross Site Scripting (Persistent))
+40018	FAIL	(SQL Injection)
+90019	FAIL	(Server Side Code Injection)
+90020	FAIL	(Remote OS Command Injection)
+90035	FAIL	(Server Side Template Injection)
+6	FAIL	(Path Traversal)

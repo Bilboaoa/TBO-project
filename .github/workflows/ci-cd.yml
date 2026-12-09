@@ -1,0 +1,155 @@
+name: CI/CD Security Pipeline
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: Unit Tests (pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install -e ".[test]"
+
+      - name: Run unit tests
+        run: pytest -v
+
+  sca-trivy:
+    name: SCA (Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Scan dependencies with Trivy
+        run: |
+          docker run --rm -v "${{ github.workspace }}":/src aquasec/trivy:latest fs \
+            --scanners vuln --severity HIGH,CRITICAL --exit-code 1 /src
+
+  sast-semgrep:
+    name: SAST (Semgrep)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Scan source code with Semgrep
+        run: |
+          docker run --rm -v "${{ github.workspace }}":/src semgrep/semgrep:latest semgrep scan \
+            --config p/python --config p/flask --config p/security-audit --error /src/flaskr
+
+  dast-zap:
+    name: DAST (OWASP ZAP)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Install Flaskr application
+        run: |
+          pip install -r requirements.txt
+          pip install --no-deps .
+          flask --app flaskr init-db
+
+      - name: Start Flaskr and run OWASP ZAP full scan
+        run: |
+          gunicorn --bind 127.0.0.1:5000 --workers 2 "flaskr:create_app()" > gunicorn.log 2>&1 &
+          APP_PID=$!
+          trap 'kill "$APP_PID" 2>/dev/null || true' EXIT
+
+          ready=0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:5000/hello >/dev/null; then
+              echo "Application is up."
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$ready" -ne 1 ]; then
+            echo "Application failed to start:"
+            cat gunicorn.log
+            exit 1
+          fi
+
+          mkdir -p zap-wrk
+          cp .github/zap-rules.tsv zap-wrk/rules.tsv
+          chmod -R 777 zap-wrk
+          docker run --rm --network host -v "${{ github.workspace }}/zap-wrk":/zap/wrk:rw \
+            ghcr.io/zaproxy/zaproxy:stable zap-full-scan.py \
+            -t http://127.0.0.1:5000 \
+            -c rules.tsv \
+            -r zap-report.html \
+            -I
+
+      - name: Upload OWASP ZAP report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zap-dast-report
+          path: zap-wrk/zap-report.html
+          if-no-files-found: ignore
+
+  build-and-push:
+    name: Build and Push Docker Image
+    needs:
+      - unit-tests
+      - sca-trivy
+      - sast-semgrep
+      - dast-zap
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine Docker image tag
+        id: meta
+        run: |
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            echo "tag=latest" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=beta" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        env:
+          IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/tbo-project:${{ steps.meta.outputs.tag }}
+        run: |
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
